@@ -369,6 +369,8 @@ async function processLicensedBulkItem({
       finalMetadata: {
         error_message: error.message,
         error_code: error.code || 'GENERATION_FAILED',
+        normalized_error_code: error.errorCode || 'internal_error',
+        provider_call_skipped: error.providerCallSkipped === true,
         batch_job_id: jobId,
         item_index: itemIndex
       }
