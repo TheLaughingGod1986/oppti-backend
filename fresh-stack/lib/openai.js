@@ -1,5 +1,5 @@
 const axios = require('axios');
-const { classifyProviderError } = require('./generationErrors');
+const { classifyProviderError, publicMessageFor, GENERATION_ERROR_CODES } = require('./generationErrors');
 
 function buildPrompt(context = {}) {
   const lines = [
@@ -55,6 +55,11 @@ function altTextCallTimeout(startedAt, now = Date.now()) {
   const remaining = ALT_TEXT_TOTAL_BUDGET_MS - (now - startedAt);
   return Math.max(1000, Math.min(ALT_TEXT_PER_CALL_TIMEOUT_MS, remaining));
 }
+
+// Shared by single and bulk alt text in this worker only. A balance failure
+// pauses new provider calls briefly. Normal rate limits never open this gate.
+const BALANCE_PAUSE_MS = 60_000;
+let balancePauseUntil = 0;
 
 async function generateAltText({ image, context }) {
   const apiKey = process.env.ALTTEXT_OPENAI_API_KEY || process.env.OPENAI_API_KEY;
@@ -128,6 +133,14 @@ async function generateAltText({ image, context }) {
     logger.debug('[OpenAI] Using API key', {
       hasApiKey: true,
       model: preferredModel
+    });
+  }
+
+  if (Date.now() < balancePauseUntil) {
+    const errorCode = GENERATION_ERROR_CODES.PROVIDER_BALANCE_EXHAUSTED;
+    throw Object.assign(new Error(publicMessageFor(errorCode)), {
+      code: 'BACKEND_CONFIG_ERROR', errorCode, httpStatusForClient: 503,
+      isRetryable: false, providerCallSkipped: true
     });
   }
 
@@ -251,10 +264,15 @@ async function generateAltText({ image, context }) {
     const providerErrorCode = error?.response?.data?.error?.code || error?.response?.status || 'UNKNOWN';
     const httpStatus = error?.response?.status || null;
     const classified = classifyProviderError(error);
+    if (classified.errorCode === GENERATION_ERROR_CODES.PROVIDER_BALANCE_EXHAUSTED) {
+      balancePauseUntil = Date.now() + BALANCE_PAUSE_MS;
+    }
     const isApiKeyError = classified.errorCode === 'provider_auth_error';
     // Authentication responses may echo the rejected credential. Keep both
     // diagnostics and the client-facing error free of provider key material.
-    const message = isApiKeyError ? 'OpenAI authentication failed. Check the configured API key.' : rawMessage;
+    const redact = [GENERATION_ERROR_CODES.PROVIDER_BALANCE_EXHAUSTED, GENERATION_ERROR_CODES.IMAGE_DOWNLOAD_TIMEOUT].includes(classified.errorCode);
+    const message = isApiKeyError ? 'OpenAI authentication failed. Check the configured API key.'
+      : redact ? publicMessageFor(classified.errorCode) : rawMessage;
 
     const failMeta = isProdLogging
       ? {

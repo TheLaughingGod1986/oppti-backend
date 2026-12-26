@@ -298,6 +298,8 @@ describe('alt-text generation telemetry', () => {
 
   test.each([
     ['provider auth error', { code: 'BACKEND_CONFIG_ERROR', errorCode: 'provider_auth_error', httpStatusForClient: 502, isRetryable: false }, 502, false],
+    ['empty provider balance', { code: 'BACKEND_CONFIG_ERROR', errorCode: 'provider_balance_exhausted', httpStatusForClient: 503, isRetryable: false }, 503, false],
+    ['remote image timed out', { code: 'INVALID_REQUEST', errorCode: 'image_download_timeout', httpStatusForClient: 422, isRetryable: false }, 422, false],
     ['provider rate limit', { code: 'UPSTREAM_RATE_LIMITED', errorCode: 'provider_rate_limited', httpStatusForClient: 503, isRetryable: true }, 503, true],
     ['provider timeout', { code: 'UPSTREAM_GENERATION_ERROR', errorCode: 'provider_timeout', httpStatusForClient: 504, isRetryable: true }, 504, true],
     ['provider connection failure', { code: 'UPSTREAM_GENERATION_ERROR', errorCode: 'provider_connection_error', httpStatusForClient: 502, isRetryable: true }, 502, true],
@@ -313,6 +315,14 @@ describe('alt-text generation telemetry', () => {
     await flushAsyncEvents();
 
     expect(res.status).toBe(expectedStatus);
+    expect(quotaService.finalizeGenerationQuotaReservation).toHaveBeenCalledTimes(1);
+    expect(quotaService.finalizeGenerationQuotaReservation).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        success: false,
+        finalMetadata: expect.objectContaining({ normalized_error_code: errorShape.errorCode })
+      })
+    );
     expect(res.body).toMatchObject({
       code: errorShape.code,
       error_code: errorShape.errorCode,

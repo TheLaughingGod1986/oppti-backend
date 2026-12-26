@@ -12,6 +12,8 @@ const GENERATION_ERROR_CODES = Object.freeze({
   AUTHENTICATION_FAILED: 'authentication_failed',
   QUOTA_EXHAUSTED: 'quota_exhausted',
   PROVIDER_AUTH_ERROR: 'provider_auth_error',
+  PROVIDER_BALANCE_EXHAUSTED: 'provider_balance_exhausted',
+  IMAGE_DOWNLOAD_TIMEOUT: 'image_download_timeout',
   PROVIDER_RATE_LIMITED: 'provider_rate_limited',
   PROVIDER_TIMEOUT: 'provider_timeout',
   PROVIDER_CONNECTION_ERROR: 'provider_connection_error',
@@ -94,6 +96,22 @@ function classifyProviderError(error) {
     };
   }
 
+  // A depleted provider account and a client using up their own allowance
+  // require different actions. Neither a retry loop nor a user upgrade fixes this.
+  const providerError = error?.response?.data?.error;
+  const depleted = [providerError?.code, providerError?.type].some(value =>
+    ['insufficient_quota', 'billing_hard_limit_reached'].includes(value)
+  ) || /no credits remaining|exceeded your current quota|billing hard limit/i.test(message);
+  if (providerStatus === 429 && depleted) {
+    return {
+      errorCode: GENERATION_ERROR_CODES.PROVIDER_BALANCE_EXHAUSTED,
+      legacyCode: 'BACKEND_CONFIG_ERROR',
+      httpStatus: 503,
+      retryable: false,
+      providerStatus
+    };
+  }
+
   if (providerStatus === 429) {
     return {
       errorCode: GENERATION_ERROR_CODES.PROVIDER_RATE_LIMITED,
@@ -110,6 +128,19 @@ function classifyProviderError(error) {
       legacyCode: 'UPSTREAM_GENERATION_ERROR',
       httpStatus: 502,
       retryable: true,
+      providerStatus
+    };
+  }
+
+  // The image fetch failed inside the provider. Repeating the same URL
+  // immediately is unlikely to help. Do not fetch untrusted URLs here.
+  if ([400, 422].includes(providerStatus) &&
+      /unable to download content from the provided URL before the timeout|timeout while downloading|timed out (?:while )?(?:fetching|downloading) (?:the )?image/i.test(message)) {
+    return {
+      errorCode: GENERATION_ERROR_CODES.IMAGE_DOWNLOAD_TIMEOUT,
+      legacyCode: 'INVALID_REQUEST',
+      httpStatus: 422,
+      retryable: false,
       providerStatus
     };
   }
@@ -157,6 +188,10 @@ function publicMessageFor(errorCode) {
       return 'The image format is not supported. Please use png, jpeg, gif or webp.';
     case GENERATION_ERROR_CODES.PROVIDER_AUTH_ERROR:
       return 'The alt text service is temporarily misconfigured. Please try again later.';
+    case GENERATION_ERROR_CODES.PROVIDER_BALANCE_EXHAUSTED:
+      return 'The generation service is temporarily unavailable. Please try again later.';
+    case GENERATION_ERROR_CODES.IMAGE_DOWNLOAD_TIMEOUT:
+      return 'The image took too long to load. Check that the file is accessible or use a smaller local image.';
     case GENERATION_ERROR_CODES.PROVIDER_RATE_LIMITED:
       return 'The AI provider is rate limiting requests. Please retry shortly.';
     case GENERATION_ERROR_CODES.PROVIDER_TIMEOUT:

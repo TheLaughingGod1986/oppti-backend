@@ -1969,6 +1969,7 @@ async function buildSubscriptionStatusPayload({ supabase, subscription, priceIds
       cancel_at_period_end: Boolean(subscription?.cancel_at_period_end),
       current_period_start: toIsoFromUnix(subscriptionPeriod.start),
       current_period_end: toIsoFromUnix(subscriptionPeriod.end),
+      ended_at: toIsoFromUnix(subscription?.ended_at),
       canceled_at: subscription?.canceled_at
         ? new Date(subscription.canceled_at * 1000).toISOString()
         : null
@@ -2205,6 +2206,27 @@ async function reconcileSubscriptionStatus({
     });
     trace.licenses_updated = Boolean(pointerUpdates.license?.success);
     trace.canceled_pointer_updates = pointerUpdates;
+
+    // Legacy reporting rows can outlive the site subscription. Mirror only a
+    // terminal deletion for this exact Stripe ID, never a scheduled cancellation
+    // or an unrelated replacement subscription. No insert and no access changes.
+    if (eventProperties?.stripe_event_type === 'customer.subscription.deleted' &&
+        status === 'canceled' && subscription.ended_at) {
+      const canceledAt = subscription.canceled_at || subscription.ended_at;
+      try {
+        const { error } = await supabase.from('subscriptions').update({
+          status: 'canceled',
+          cancel_at_period_end: false,
+          canceled_at: canceledAt,
+          cancelled_at: canceledAt,
+          ended_at: subscription.ended_at
+        }).eq('stripe_subscription_id', stripeSubscriptionId).eq('status', 'active');
+        if (error) throw error;
+      } catch {
+        logger.warn('[billing] legacy cancellation mirror failed', { stripeEventId });
+        trace.legacy_mirror_failed = true;
+      }
+    }
   }
 
   return trace;

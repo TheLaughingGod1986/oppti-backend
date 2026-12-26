@@ -133,3 +133,53 @@ describe('generateAltText error normalization', () => {
     await expect(generateAltText({ image: { base64: 'aGVsbG8=' }, context: { title: 'Sample' } })).rejects.toMatchObject({ errorCode: 'provider_invalid_response' });
   });
 });
+
+describe('alt text provider protection', () => {
+  const input = { image: { url: 'https://example.com/image.jpg' }, context: {} };
+  const original = process.env.ALTTEXT_OPENAI_API_KEY;
+  let now = Date.now();
+  beforeEach(() => {
+    jest.useFakeTimers({ now: now += 120000 });
+    axios.post.mockReset();
+    process.env.ALTTEXT_OPENAI_API_KEY = 'test';
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+    if (original === undefined) delete process.env.ALTTEXT_OPENAI_API_KEY;
+    else process.env.ALTTEXT_OPENAI_API_KEY = original;
+  });
+
+  test('a failed image fetch is terminal for that URL and does not block other images', async () => {
+    axios.post.mockRejectedValueOnce(providerRejection(400,
+      'Unable to download content from the provided URL before the timeout. https://example.com/private'));
+    await expect(generateAltText(input)).rejects.toMatchObject({
+      errorCode: 'image_download_timeout', httpStatusForClient: 422,
+      isRetryable: false, message: expect.not.stringContaining('example.com')
+    });
+    axios.post.mockRejectedValueOnce(providerRejection(429, 'Rate limit reached'));
+    await expect(generateAltText(input)).rejects.toMatchObject({ errorCode: 'provider_rate_limited', isRetryable: true });
+    expect(axios.post).toHaveBeenCalledTimes(2);
+  });
+
+  test.each([
+    ['You have no credits remaining. Add credits to continue using the API at https://example.com/private', null],
+    ['Account limit', 'insufficient_quota']
+  ])('pause on exhausted provider balance and automatically recover: %s', async (message, code) => {
+    const err = providerRejection(429, message);
+    err.response.data.error.code = code;
+    axios.post.mockRejectedValueOnce(err);
+    await expect(generateAltText(input)).rejects.toMatchObject({
+      code: 'BACKEND_CONFIG_ERROR', errorCode: 'provider_balance_exhausted',
+      httpStatusForClient: 503, isRetryable: false, message: expect.not.stringContaining('example.com')
+    });
+    jest.advanceTimersByTime(59999);
+    await expect(generateAltText(input)).rejects.toMatchObject({
+      providerCallSkipped: true, errorCode: 'provider_balance_exhausted', isRetryable: false
+    });
+    expect(axios.post).toHaveBeenCalledTimes(1);
+    jest.advanceTimersByTime(1);
+    axios.post.mockResolvedValueOnce({data: { choices: [{ message: { content: 'Fresh result' } }] }});
+    await expect(generateAltText(input)).resolves.toMatchObject({altText: 'Fresh result'});
+    expect(axios.post).toHaveBeenCalledTimes(2);
+  });
+});

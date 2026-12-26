@@ -1320,6 +1320,7 @@ function createAltTextRouter({
           error_message: error.message,
           error_code: errorCode,
           normalized_error_code: normalizedErrorCode,
+          provider_call_skipped: error.providerCallSkipped === true,
           generation_run_id: generationRunId,
           retry_count: retryCount,
           request_id: req.id || null

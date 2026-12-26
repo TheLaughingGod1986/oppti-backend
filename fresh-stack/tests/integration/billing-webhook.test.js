@@ -179,6 +179,22 @@ function createSupabaseMock({
         };
       }
 
+      if (table === 'subscriptions') {
+        return {
+          update(payload) {
+            return {
+              eq(column, value) {
+                return {
+                  async eq(statusColumn, statusValue) {
+                    updates.push({ table, column, value, statusColumn, statusValue, payload });
+                    return { error: null };
+                  }
+                };
+              }
+            };
+          }
+        };
+      }
       if (table === 'site_subscriptions') {
         const createSelectChain = (initialRows) => {
           const state = {
@@ -2000,6 +2016,7 @@ describe('POST /billing/webhook', () => {
           current_period_start: 1780272000,
           current_period_end: 1782864000,
           canceled_at: 1780358400,
+          ended_at: 1780358415,
           metadata: {
             account_id: 'account_sub_deleted',
             site_id: 'site_sub_deleted',
@@ -2047,6 +2064,20 @@ describe('POST /billing/webhook', () => {
           // it sets plan=free and the current free allowance.
           quota_limit: 25,
           status: 'active'
+        }
+      }),
+      expect.objectContaining({
+        table: 'subscriptions',
+        column: 'stripe_subscription_id',
+        value: 'sub_deleted',
+        statusColumn: 'status',
+        statusValue: 'active',
+        payload: {
+          status: 'canceled',
+          canceled_at: new Date(1780358400 * 1000).toISOString(),
+          cancelled_at: new Date(1780358400 * 1000).toISOString(),
+          ended_at: new Date(1780358415 * 1000).toISOString(),
+          cancel_at_period_end: false
         }
       }),
       expect.objectContaining({
