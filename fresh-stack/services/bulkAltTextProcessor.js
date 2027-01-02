@@ -32,8 +32,7 @@ function buildItemFingerprint({
   return hashRequestFingerprint({
     site_hash: siteKey || null,
     wp_install_uuid: siteKey || null,
-    user_id: userInfo?.user_id || null,
-    user_email: userInfo?.user_email || null,
+    has_user_id: Boolean(userInfo?.user_id),
     anon_id: null,
     filename: normalized.filename || null,
     url: normalized.url || null,
@@ -114,10 +113,10 @@ function logBulkGenerationTrace({
     generation_requests_used: Boolean(reservation?.reservation?.generation_request_id),
     usage_events_used: Boolean(reservation?.reservation?.generation_request_id),
     usage_logs_write_succeeded: usageWrite ? !usageWrite.error : null,
-    usage_logs_write_error: usageWrite?.error ? usageWrite.error.message || String(usageWrite.error) : null,
+    usage_logs_write_error: usageWrite?.skipped ? 'USAGE_SKIPPED_UNCONFIRMED_DEBIT' : (usageWrite?.error ? 'USAGE_WRITE_FAILED' : null),
     quota_summaries_should_have_updated: Boolean(usageWrite?.quota_summary_expected),
     generation_requests_final_status: finalizeResult?.data?.status || null,
-    generation_finalize_error: finalizeResult?.error ? finalizeResult.error.message || String(finalizeResult.error) : null
+    generation_finalize_error: finalizeResult?.error ? 'GENERATION_FINALIZATION_UNCONFIRMED' : null
   };
   const hasFailure = Boolean(
     payload.usage_logs_write_error
@@ -256,112 +255,15 @@ async function processLicensedBulkItem({
   let licenseId = null;
 
   const genStart = Date.now();
+  let generationResult;
   try {
-    const generationResult = await generateAltText({
+    generationResult = await generateAltText({
       image: providerImage,
       context: { ...itemContext, filename: normalized.filename }
     });
-    const generationTimeMs = Date.now() - genStart;
-
-    const finalizeResult = await finalizeGenerationQuotaReservation(supabase, {
-      generationRequestId: reservation.reservation?.generation_request_id || null,
-      success: true,
-      finalMetadata: {
-        batch_job_id: jobId,
-        item_index: itemIndex,
-        model_used: generationResult.meta?.modelUsed || null,
-        total_tokens: generationResult.usage?.total_tokens || null
-      }
-    });
-
-    if (effectiveLicenseKey) {
-      try {
-        const { data: licenseData } = await supabase
-          .from('licenses')
-          .select('id')
-          .eq('license_key', effectiveLicenseKey)
-          .maybeSingle();
-        licenseId = licenseData?.id || null;
-      } catch (_e) {
-        /* best-effort */
-      }
+    if (typeof generationResult?.altText !== 'string' || !generationResult.altText.trim()) {
+      throw Object.assign(new Error('No alt text returned'), { code: 'EMPTY_ALT_TEXT' });
     }
-
-    const attribution = await resolveUsageAttributionUserId(supabase, {
-      req: null,
-      siteHash: effectiveSite?.site_hash || siteKey,
-      effectiveSite,
-      licenseId
-    });
-
-    const usageWrite = await recordUsage(supabase, {
-      licenseKey: effectiveLicenseKey,
-      licenseId: licenseId || attribution.userId || null,
-      siteHash: effectiveSite?.site_hash || siteKey,
-      userId: null,
-      userEmail: userInfo?.user_email,
-      pluginVersion: userInfo?.plugin_version,
-      creditsUsed: 1,
-      promptTokens: generationResult.usage?.prompt_tokens,
-      completionTokens: generationResult.usage?.completion_tokens,
-      totalTokens: generationResult.usage?.total_tokens,
-      cached: false,
-      modelUsed: generationResult.meta?.modelUsed,
-      generationTimeMs,
-      imageUrl: normalized.url,
-      imageFilename: normalized.filename,
-      endpoint: 'api/jobs/bulk',
-      status: 'success'
-    });
-
-    logger.debug('[usage] attribution_debug', {
-      usage_log_id: usageWrite?.data?.id || null,
-      site_hash_present: Boolean(effectiveSite?.site_hash || siteKey),
-      license_id_present: Boolean(licenseId),
-      user_id_source: attribution.source,
-      endpoint: 'api/jobs/bulk',
-      credits_used: 1
-    });
-
-    if (effectiveSite?.id) {
-      await upsertGeneratedImageAltState(supabase, {
-        siteId: effectiveSite.id,
-        image: normalized,
-        context: itemContext,
-        altText: generationResult.altText,
-        requestId: null,
-        generationRequestId: reservation.reservation?.generation_request_id || null
-      });
-    } else {
-      logger.warn('[image-state] ledger_write_skipped', {
-        site_id: null,
-        ...siteRefForLog(effectiveSite?.site_hash || siteKey || null),
-        batch_job_id: jobId,
-        item_index: itemIndex,
-        error: 'SITE_ID_UNAVAILABLE_AFTER_GENERATION'
-      });
-    }
-
-    logBulkGenerationTrace({
-      reservation,
-      effectiveSite,
-      effectiveLicenseKey,
-      userInfo,
-      usageWrite,
-      finalizeResult,
-      jobId,
-      itemIndex,
-      finalResultState: 'succeeded'
-    });
-
-    return {
-      success: true,
-      altText: generationResult.altText,
-      usage: generationResult.usage,
-      meta: generationResult.meta,
-      warnings,
-      providerDurationMs: generationTimeMs
-    };
   } catch (error) {
     const finalizeResult = await finalizeGenerationQuotaReservation(supabase, {
       generationRequestId: reservation.reservation?.generation_request_id || null,
@@ -395,6 +297,137 @@ async function processLicensedBulkItem({
       isRetryable: error.isRetryable === true
     };
   }
+
+  // Only provider failures may release the reservation. An interrupted response
+  // from finalization can mean the transaction already committed.
+  const generationTimeMs = Date.now() - genStart;
+  let finalizeResult;
+  try {
+    finalizeResult = await finalizeGenerationQuotaReservation(supabase, {
+      generationRequestId: reservation.reservation?.generation_request_id || null,
+      success: true,
+      finalMetadata: {
+        batch_job_id: jobId,
+        item_index: itemIndex,
+        model_used: generationResult.meta?.modelUsed || null,
+        total_tokens: generationResult.usage?.total_tokens || null
+      }
+    });
+  } catch {
+    finalizeResult = { error: { message: 'GENERATION_FINALIZATION_UNCONFIRMED' } };
+  }
+
+  if (effectiveLicenseKey) {
+    try {
+      const { data: licenseData } = await supabase
+        .from('licenses')
+        .select('id')
+        .eq('license_key', effectiveLicenseKey)
+        .maybeSingle();
+      licenseId = licenseData?.id || null;
+    } catch (_e) {
+      /* best-effort */
+    }
+  }
+
+  let attribution = { userId: null, source: 'unavailable' };
+  try {
+    attribution = await resolveUsageAttributionUserId(supabase, {
+      req: null,
+      siteHash: effectiveSite?.site_hash || siteKey,
+      effectiveSite,
+      licenseId
+    });
+  } catch {
+    logger.warn('[usage] attribution_unavailable', { batch_job_id: jobId, item_index: itemIndex });
+  }
+
+  // Usage rows update quota summaries through a database trigger. A legacy
+  // reservation is charged on reserve, while V2 needs a confirmed success.
+  const confirmed = !reservation.reservation?.generation_request_id ||
+    (!finalizeResult?.error && finalizeResult?.data?.ok !== false &&
+      finalizeResult?.data?.status === 'succeeded');
+  let usageWrite;
+  if (!confirmed) {
+    usageWrite = { skipped: true, error: true };
+  } else {
+    try {
+      usageWrite = await recordUsage(supabase, {
+        licenseKey: effectiveLicenseKey,
+        licenseId: licenseId || attribution.userId || null,
+        siteHash: effectiveSite?.site_hash || siteKey,
+        userId: null,
+        userEmail: userInfo?.user_email,
+        pluginVersion: userInfo?.plugin_version,
+        creditsUsed: 1,
+        promptTokens: generationResult.usage?.prompt_tokens,
+        completionTokens: generationResult.usage?.completion_tokens,
+        totalTokens: generationResult.usage?.total_tokens,
+        cached: false,
+        modelUsed: generationResult.meta?.modelUsed,
+        generationTimeMs,
+        imageUrl: normalized.url,
+        imageFilename: normalized.filename,
+        endpoint: 'api/jobs/bulk',
+        status: 'success'
+      });
+    } catch {
+      usageWrite = { error: { message: 'USAGE_WRITE_FAILED' } };
+    }
+  }
+
+  logger.debug('[usage] attribution_debug', {
+    usage_log_id: usageWrite?.data?.id || null,
+    site_hash_present: Boolean(effectiveSite?.site_hash || siteKey),
+    license_id_present: Boolean(licenseId),
+    user_id_source: attribution.source,
+    endpoint: 'api/jobs/bulk',
+    credits_used: confirmed ? 1 : null
+  });
+
+  try {
+    if (effectiveSite?.id) {
+      await upsertGeneratedImageAltState(supabase, {
+        siteId: effectiveSite.id,
+        image: normalized,
+        context: itemContext,
+        altText: generationResult.altText,
+        requestId: null,
+        generationRequestId: reservation.reservation?.generation_request_id || null
+      });
+    } else {
+      logger.warn('[image-state] ledger_write_skipped', {
+        site_id: null,
+        ...siteRefForLog(effectiveSite?.site_hash || siteKey || null),
+        batch_job_id: jobId,
+        item_index: itemIndex,
+        error: 'SITE_ID_UNAVAILABLE_AFTER_GENERATION'
+      });
+    }
+  } catch {
+    logger.warn('[image-state] ledger_write_failed', { batch_job_id: jobId, item_index: itemIndex });
+  }
+
+  logBulkGenerationTrace({
+    reservation,
+    effectiveSite,
+    effectiveLicenseKey,
+    userInfo,
+    usageWrite,
+    finalizeResult,
+    jobId,
+    itemIndex,
+    finalResultState: 'succeeded'
+  });
+
+  return {
+    success: true,
+    altText: generationResult.altText,
+    usage: generationResult.usage,
+    meta: generationResult.meta,
+    warnings,
+    providerDurationMs: generationTimeMs
+  };
 }
 
 function createBulkAltTextProcessor({ supabase, getJobRecord, setJobRecord, itemConcurrency = 3 }) {
